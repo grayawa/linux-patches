@@ -101,7 +101,7 @@ jobs:
           name = orig[48:64]
           cmdline = orig[64:576]
           extra_cmdline = orig[608:1632]
-          rec_size, rec_off, hdr_size, dtb_size, dtb_addr = struct.unpack_from("<IQIQQ", orig, 1632)
+          rec_size, rec_off, hdr_size, dtb_size, dtb_addr = struct.unpack_from("<IQIIQ", orig, 1632)
           def align(n): return ((n + page_size - 1) // page_size) * page_size
           r_off = page_size + align(ksize)
           s_off = r_off + align(rsize)
@@ -127,7 +127,7 @@ jobs:
           hdr[576:608] = img_id
           hdr[608:1632] = extra_cmdline
           new_rec_off = (page_size + align(len(kernel)) + align(len(ramdisk)) + align(len(second))) if rec_size else 0
-          struct.pack_into("<IQIQQ", hdr, 1632, rec_size, new_rec_off, 1660, len(dtb), dtb_addr)
+          struct.pack_into("<IQIIQ", hdr, 1632, rec_size, new_rec_off, 1660, len(dtb), dtb_addr)
           with open(out_path, "wb") as f:
               for part in (bytes(hdr), kernel, ramdisk, second, recovery_dtbo, dtb):
                   if not part:
