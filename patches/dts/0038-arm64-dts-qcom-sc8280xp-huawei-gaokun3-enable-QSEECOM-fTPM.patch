@@ -1,0 +1,59 @@
+From: Gray David <3059305632@qq.com>
+Subject: [PATCH] arm64: dts: qcom: sc8280xp-huawei-gaokun3: enable QSEECOM
+ fTPM
+
+Split the generic 0x80880000..0x808fffff no-map reservation inherited
+from sc8280xp.dtsi so the 64 KiB firmware TPMControl CRB region at
+0x80890000 (matching BIOS 2.16 uefiplat.cfg) is exposed as a dedicated
+tpm_control_mem reserved-memory node without changing the total no-map
+address coverage.
+
+Add the qseecom-ftpm node referencing tpm_control_mem so the Qualcomm
+QSEECOM fTPM 2.0 driver binds automatically on Device Tree boots.
+
+Origin: local
+Upstream-Status: Pending
+---
+ .../boot/dts/qcom/sc8280xp-huawei-gaokun3.dts | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dts b/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dts
+index bc6937a..98eeb54 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dts
+@@ -212,6 +212,23 @@
+ 	};
+ 
+ 	reserved-memory {
++		/delete-node/ reserved-region@80880000;
++
++		reserved-region@80880000 {
++			reg = <0 0x80880000 0 0x10000>;
++			no-map;
++		};
++
++		tpm_control_mem: tpm-control@80890000 {
++			reg = <0 0x80890000 0 0x10000>;
++			no-map;
++		};
++
++		reserved-region@808a0000 {
++			reg = <0 0x808a0000 0 0x60000>;
++			no-map;
++		};
++
+ 		gpu_mem: gpu-mem@8bf00000 {
+ 			reg = <0 0x8bf00000 0 0x2000>;
+ 			no-map;
+@@ -233,6 +250,11 @@
+ 		};
+ 	};
+ 
++	qseecom-ftpm {
++		compatible = "qcom,qseecom-ftpm";
++		memory-region = <&tpm_control_mem>;
++	};
++
+ 	thermal-zones {
+ 		sys-therm1-thermal {
+ 			polling-delay-passive = <5000>;

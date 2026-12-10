@@ -1,0 +1,162 @@
+From: =?UTF-8?q?Dawid=20Wr=C3=B3bel?= <me@dawidwrobel.com>
+Subject: [PATCH] soc: qcom: mdt_loader: add contiguous image assembly helpers
+
+Add qcom_mdt_get_image_size() and qcom_mdt_read_image() to assemble
+split Qualcomm MDT/segment firmware files into a single contiguous
+buffer in program-header order, as required by QSEECOM's trusted
+application loader in drivers/tee/qseecom/.
+
+Origin: other, https://github.com/wrobelda/linux/tree/qcom-qseecom-tee
+Upstream-Status: Pending
+---
+ drivers/soc/qcom/mdt_loader.c       | 99 +++++++++++++++++++++++++++++
+ include/linux/soc/qcom/mdt_loader.h | 16 +++++
+ 2 files changed, 115 insertions(+)
+
+diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
+index 002100f..504c21c 100644
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -321,6 +321,105 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
+ 	return false;
+ }
+ 
++static bool mdt_phdr_has_payload(const struct elf32_phdr *phdr)
++{
++	return phdr->p_filesz;
++}
++
++/**
++ * qcom_mdt_get_image_size() - size of the image as one contiguous blob
++ * @fw:		firmware object for the mdt file
++ *
++ * Some Qualcomm firmware loaders (including QSEECOM's application loader)
++ * take the whole image as a single buffer (the mdt followed by segment
++ * payloads) rather than placing segments at their physical addresses.
++ *
++ * Return: size in bytes, or negative errno on failure.
++ */
++ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
++{
++	const struct elf32_phdr *phdrs;
++	const struct elf32_hdr *ehdr;
++	size_t size;
++	int i;
++
++	if (!mdt_header_valid(fw))
++		return -EINVAL;
++
++	if (!qcom_mdt_bins_are_split(fw))
++		return fw->size;
++
++	ehdr = (struct elf32_hdr *)fw->data;
++	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++	size = fw->size;
++
++	for (i = 0; i < ehdr->e_phnum; i++) {
++		if (!mdt_phdr_has_payload(&phdrs[i]))
++			continue;
++
++		if (size + phdrs[i].p_filesz < size)
++			return -EINVAL;
++
++		size += phdrs[i].p_filesz;
++	}
++
++	return size;
++}
++EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
++
++/**
++ * qcom_mdt_read_image() - assemble the image as one contiguous blob
++ * @dev:	device handle to associate resources with
++ * @fw:		firmware object for the mdt file
++ * @fw_name:	name of the firmware, for construction of segment file names
++ * @mem:	buffer to assemble into
++ * @mem_size:	size of @mem, at least qcom_mdt_get_image_size()
++ *
++ * Copies the mdt and then every payload-bearing segment in program-header
++ * order into one contiguous buffer, as expected by QSEECOM's app loader.
++ *
++ * Return: number of bytes assembled, or negative errno on failure.
++ */
++ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
++			    const char *fw_name, void *mem, size_t mem_size)
++{
++	const struct elf32_phdr *phdrs;
++	const struct elf32_hdr *ehdr;
++	size_t off;
++	ssize_t ret;
++	int i;
++
++	ret = qcom_mdt_get_image_size(fw);
++	if (ret < 0)
++		return ret;
++
++	if (mem_size < (size_t)ret)
++		return -ENOSPC;
++
++	memcpy(mem, fw->data, fw->size);
++
++	if (!qcom_mdt_bins_are_split(fw))
++		return fw->size;
++
++	ehdr = (struct elf32_hdr *)fw->data;
++	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
++	off = fw->size;
++
++	for (i = 0; i < ehdr->e_phnum; i++) {
++		if (!mdt_phdr_has_payload(&phdrs[i]))
++			continue;
++
++		ret = mdt_load_split_segment(mem + off, phdrs, i, fw_name, dev);
++		if (ret)
++			return ret;
++
++		off += phdrs[i].p_filesz;
++	}
++
++	return off;
++}
++EXPORT_SYMBOL_GPL(qcom_mdt_read_image);
++
+ /**
+  * qcom_mdt_load_no_init() - load the firmware which header is loaded as fw
+  * @dev:	device handle to associate resources with
+diff --git a/include/linux/soc/qcom/mdt_loader.h b/include/linux/soc/qcom/mdt_loader.h
+index 74886f7..705f663 100644
+--- a/include/linux/soc/qcom/mdt_loader.h
++++ b/include/linux/soc/qcom/mdt_loader.h
+@@ -15,6 +15,9 @@ struct qcom_pas_context;
+ #if IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
+ 
+ ssize_t qcom_mdt_get_size(const struct firmware *fw);
++ssize_t qcom_mdt_get_image_size(const struct firmware *fw);
++ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
++			    const char *fw_name, void *mem, size_t mem_size);
+ int qcom_mdt_load(struct device *dev, const struct firmware *fw,
+ 		  const char *fw_name, int pas_id, void *mem_region,
+ 		  phys_addr_t mem_phys, size_t mem_size,
+@@ -37,6 +40,19 @@ static inline ssize_t qcom_mdt_get_size(const struct firmware *fw)
+ 	return -ENODEV;
+ }
+ 
++static inline ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
++{
++	return -ENODEV;
++}
++
++static inline ssize_t qcom_mdt_read_image(struct device *dev,
++					  const struct firmware *fw,
++					  const char *fw_name, void *mem,
++					  size_t mem_size)
++{
++	return -ENODEV;
++}
++
+ static inline int qcom_mdt_load(struct device *dev, const struct firmware *fw,
+ 				const char *fw_name, int pas_id,
+ 				void *mem_region, phys_addr_t mem_phys,
+-- 
+2.56.1
+

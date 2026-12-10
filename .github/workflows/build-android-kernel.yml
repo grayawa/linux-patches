@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build the Android Linux 7.4 kernel (vmlinuz.efi + sc8280xp-huawei-gaokun3.dtb)
+# from the patch queue on a standard GitHub-hosted ubuntu-24.04 runner, and
+# optionally repack an existing Android boot.img (header v2) with the new kernel
+# and DTB.
+name: build-android-kernel
+
+on:
+  push:
+    branches: ['tee-ftpm-*']
+  workflow_dispatch:
+    inputs:
+      orig_boot_img_url:
+        description: "Optional URL to an existing gaokun3 Android boot.img (header v2) to repack with the new vmlinuz.efi and DTB"
+        required: false
+        default: "https://github.com/gaokun3-dev/gaokun-android/releases/download/v1.0.0/boot.img"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out linux-patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check patch queue
+        run: python3 scripts/check.py
+
+      - name: Install cross-compile, BTF, and Rust kernel dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            bc bison build-essential clang cpio dwarves flex gawk \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libclang-dev libelf-dev libssl-dev llvm lld \
+            python3 xz-utils zstd curl
+          # Install Rust toolchain + rust-src + bindgen-cli for Linux 7.4 Rust binder.
+          rustup default stable
+          rustup component add rust-src
+          cargo install --locked bindgen-cli
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Replay Android patch series onto upstream baseline
+        run: |
+          python3 scripts/replay.py "$RUNNER_TEMP/linux" \
+            --flavor android \
+            --fetch "https://github.com/gaokun3-dev/linux.git" \
+            --fetch-base-url
+
+      - name: Configure Android 7.4 kernel
+        run: |
+          mkdir -p "$RUNNER_TEMP/kout"
+          cd "$RUNNER_TEMP/linux"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="$RUNNER_TEMP/kout" gaokun3_defconfig
+          bash "$GITHUB_WORKSPACE/flavors/android/config/kernel-config-android.sh" "$RUNNER_TEMP/kout"
+          bash "$GITHUB_WORKSPACE/flavors/android/config/kernel-config-7.4.sh" "$RUNNER_TEMP/kout"
+
+      - name: Compile vmlinuz.efi and gaokun3 DTB
+        run: |
+          make -C "$RUNNER_TEMP/linux" \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            O="$RUNNER_TEMP/kout" -j"$(nproc)" \
+            vmlinuz.efi qcom/sc8280xp-huawei-gaokun3.dtb
+          mkdir -p "$RUNNER_TEMP/artifacts/dtb"
+          cp "$RUNNER_TEMP/kout/arch/arm64/boot/vmlinuz.efi" "$RUNNER_TEMP/artifacts/vmlinuz.efi"
+          cp "$RUNNER_TEMP/kout/arch/arm64/boot/dts/qcom/sc8280xp-huawei-gaokun3.dtb" "$RUNNER_TEMP/artifacts/dtb/gaokun3.dtb"
+          cp "$RUNNER_TEMP/kout/.config" "$RUNNER_TEMP/artifacts/kernel.config"
+          ls -lh "$RUNNER_TEMP/artifacts/vmlinuz.efi" "$RUNNER_TEMP/artifacts/dtb/gaokun3.dtb"
+
+      - name: Repack Android boot.img (header v2)
+        env:
+          ORIG_URL: ${{ inputs.orig_boot_img_url || 'https://github.com/gaokun3-dev/gaokun-android/releases/download/v1.0.0/boot.img' }}
+        run: |
+          curl -fSL "$ORIG_URL" -o "$RUNNER_TEMP/orig-boot.img"
+          python3 - "$RUNNER_TEMP/orig-boot.img" \
+            "$RUNNER_TEMP/artifacts/vmlinuz.efi" \
+            "$RUNNER_TEMP/artifacts/dtb/gaokun3.dtb" \
+            "$RUNNER_TEMP/artifacts/boot.img" << 'EOF'
+          import hashlib, struct, sys
+          orig_path, kernel_path, dtb_path, out_path = sys.argv[1:5]
+          orig = open(orig_path, "rb").read()
+          assert orig[:8] == b"ANDROID!", "not an Android boot image"
+          (ksize, kaddr, rsize, raddr, ssize, saddr, taddr, page_size,
+           hdr_ver, os_ver) = struct.unpack_from("<10I", orig, 8)
+          assert hdr_ver == 2, f"expected boot header v2, got {hdr_ver}"
+          name = orig[48:64]
+          cmdline = orig[64:576]
+          extra_cmdline = orig[608:1632]
+          rec_size, rec_off, hdr_size, dtb_size, dtb_addr = struct.unpack_from("<IQIQQ", orig, 1632)
+          def align(n): return ((n + page_size - 1) // page_size) * page_size
+          r_off = page_size + align(ksize)
+          s_off = r_off + align(rsize)
+          rec_pos = s_off + align(ssize)
+          ramdisk = orig[r_off:r_off + rsize]
+          second = orig[s_off:s_off + ssize]
+          recovery_dtbo = orig[rec_pos:rec_pos + rec_size]
+          kernel = open(kernel_path, "rb").read()
+          dtb = open(dtb_path, "rb").read()
+          assert dtb[:4] == b"\xd0\x0d\xfe\xed", "invalid DTB magic"
+          h = hashlib.sha1()
+          for part in (kernel, ramdisk, second, recovery_dtbo, dtb):
+              h.update(part)
+              h.update(struct.pack("<I", len(part)))
+          img_id = h.digest().ljust(32, b"\x00")
+          hdr = bytearray(page_size)
+          hdr[0:8] = b"ANDROID!"
+          struct.pack_into("<10I", hdr, 8,
+              len(kernel), kaddr, len(ramdisk), raddr, len(second), saddr,
+              taddr, page_size, 2, os_ver)
+          hdr[48:64] = name
+          hdr[64:576] = cmdline
+          hdr[576:608] = img_id
+          hdr[608:1632] = extra_cmdline
+          new_rec_off = (page_size + align(len(kernel)) + align(len(ramdisk)) + align(len(second))) if rec_size else 0
+          struct.pack_into("<IQIQQ", hdr, 1632, rec_size, new_rec_off, 1660, len(dtb), dtb_addr)
+          with open(out_path, "wb") as f:
+              for part in (bytes(hdr), kernel, ramdisk, second, recovery_dtbo, dtb):
+                  if not part:
+                      continue
+                  f.write(part)
+                  pad = align(len(part)) - len(part)
+                  if pad:
+                      f.write(b"\x00" * pad)
+          print(f"Repacked {out_path}: kernel={len(kernel)} ramdisk={len(ramdisk)} dtb={len(dtb)}")
+          EOF
+          ls -lh "$RUNNER_TEMP/artifacts/boot.img"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gaokun3-android-kernel-7.4
+          path: ${{ runner.temp }}/artifacts/
+          retention-days: 14

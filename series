@@ -240,8 +240,12 @@ patches/dts/0034-arm64-dts-qcom-sc8280xp-huawei-gaokun3-Probe-the-camera-modules
 patches/dts/0035-arm64-dts-qcom-sc8280xp-huawei-gaokun3-Describe-the-S5K3L6-rear-camera.patch
 patches/dts/0036-arm64-dts-qcom-sc8280xp-limit-the-video-core-clock-to-444-MHz.patch
 patches/dts/0037-arm64-dts-qcom-sc8280xp-huawei-gaokun3-Keep-vreg_l6b-and-vreg_l6d-in-high-power-mode.patch
+patches/dts/0038-arm64-dts-qcom-sc8280xp-huawei-gaokun3-enable-QSEECOM-fTPM.patch
 patches/fingerprint/0001-firmware-qcom-scm-qseecom-app-load-shutdown-listener.patch
 patches/fingerprint/0002-firmware-qcom-gaokun3-fingerprint-ioctl.patch
 patches/fingerprint/0003-firmware-qcom-gaokun3-fpcmd-add-the-Goodix-GDIX5125-sensor.patch
 patches/fingerprint/0004-firmware-qcom-gaokun3-fpcmd-accept-any-reply-to-the-FTE7001-indirect-read.patch
 patches/fingerprint/0005-firmware-qcom-gaokun3-fpcmd-report-Goodix-finger-down-and-lift-off.patch
+patches/tee/0001-soc-qcom-mdt_loader-add-contiguous-image-assembly-helpers.patch
+patches/tee/0002-tee-add-Qualcomm-QSEECOM-TEE-subsystem-driver.patch
+patches/tpm/0001-tpm-add-Qualcomm-QSEECOM-fTPM-2.0-driver.patch

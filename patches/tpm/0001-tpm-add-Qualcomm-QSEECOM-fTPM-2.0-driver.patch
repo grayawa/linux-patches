@@ -1,0 +1,444 @@
+From: Gray David <3059305632@qq.com>
+Subject: [PATCH] tpm: add Qualcomm QSEECOM fTPM 2.0 driver
+
+Qualcomm SC8280XP Windows-on-ARM platforms such as the Huawei MateBook E Go
+(gaokun3) run a resident firmware TPM 2.0 trusted application ("qcom.tz.tpm",
+backed by an RPMB partition) inside TrustZone. On Device Tree boots where
+ACPI TPM2 tables are not used, Linux has no driver to bind to this fTPM.
+
+Add a platform driver ("qcom,qseecom-ftpm") that maps the firmware-reserved
+TPMControl CRB region specified via memory-region, creates an SHM Bridge
+over the 12 KiB control/command/response buffer, binds it via QSEECOM
+SET_CTRL_AREA (0x400b) and POWER_ON (0x4001), executes TPM 2.0 commands
+synchronously via EXECUTE (0x4008), and registers a standard TPM 2.0 chip
+exposing /dev/tpm0, /dev/tpmrm0, and the TPM hwrng. On remove or shutdown,
+the driver issues FLUSH_DISABLE (0x4013) and tears down the SHM Bridge.
+
+Origin: local
+Upstream-Status: Pending
+---
+ drivers/char/tpm/Kconfig            |   8 +
+ drivers/char/tpm/Makefile           |   1 +
+ drivers/char/tpm/tpm_qseecom_ftpm.c | 383 ++++++++++++++++++++++++++++
+ 3 files changed, 392 insertions(+)
+ create mode 100644 drivers/char/tpm/tpm_qseecom_ftpm.c
+
+diff --git a/drivers/char/tpm/Kconfig b/drivers/char/tpm/Kconfig
+index 5f672f2..321a01b 100644
+--- a/drivers/char/tpm/Kconfig
++++ b/drivers/char/tpm/Kconfig
+@@ -243,6 +243,14 @@ config TCG_FTPM_TEE
+ 	help
+ 	  This driver proxies for firmware TPM running in TEE.
+ 
++config TCG_QCOM_QSEECOM_FTPM
++	tristate "Qualcomm QSEECOM fTPM 2.0 Interface"
++	depends on QCOM_QSEECOM && QCOM_TZMEM_MODE_SHMBRIDGE
++	help
++	  This driver provides a TPM 2.0 interface to the resident Qualcomm
++	  TrustZone firmware TPM application ("qcom.tz.tpm") over QSEECOM,
++	  using the firmware-reserved CRB control area shared via SHM Bridge.
++
+ config TCG_SVSM
+ 	tristate "SNP SVSM vTPM interface"
+ 	depends on AMD_MEM_ENCRYPT
+diff --git a/drivers/char/tpm/Makefile b/drivers/char/tpm/Makefile
+index 5b5cdc0..9db1580 100644
+--- a/drivers/char/tpm/Makefile
++++ b/drivers/char/tpm/Makefile
+@@ -45,5 +45,6 @@ obj-$(CONFIG_TCG_CRB) += tpm_crb.o
+ obj-$(CONFIG_TCG_ARM_CRB_FFA) += tpm_crb_ffa.o
+ obj-$(CONFIG_TCG_VTPM_PROXY) += tpm_vtpm_proxy.o
+ obj-$(CONFIG_TCG_FTPM_TEE) += tpm_ftpm_tee.o
++obj-$(CONFIG_TCG_QCOM_QSEECOM_FTPM) += tpm_qseecom_ftpm.o
+ obj-$(CONFIG_TCG_SVSM) += tpm_svsm.o
+ obj-$(CONFIG_TCG_LOONGSON) += tpm_loongson.o
+diff --git a/drivers/char/tpm/tpm_qseecom_ftpm.c b/drivers/char/tpm/tpm_qseecom_ftpm.c
+new file mode 100644
+index 0000000..5eaf8dd
+--- /dev/null
++++ b/drivers/char/tpm/tpm_qseecom_ftpm.c
+@@ -0,0 +1,383 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm QSEECOM firmware TPM (fTPM) 2.0 driver.
++ *
++ * Interfaces with the resident Qualcomm TrustZone TPM Trusted Application
++ * ("qcom.tz.tpm") over QSEECOM using the firmware-reserved CRB control area
++ * shared via SHM Bridge.
++ */
++
++#include <linux/cleanup.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/slab.h>
++#include <linux/tpm.h>
++#include <linux/unaligned.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/firmware/qcom/qcom_tzmem.h>
++
++#include "tpm.h"
++
++#define QSEECOM_FTPM_APP_NAME		"qcom.tz.tpm"
++
++#define QSEECOM_FTPM_CMD_POWER_ON	0x4001U
++#define QSEECOM_FTPM_CMD_EXECUTE	0x4008U
++#define QSEECOM_FTPM_CMD_SET_CTRL_AREA	0x400bU
++#define QSEECOM_FTPM_CMD_FLUSH_DISABLE	0x4013U
++
++#define QSEECOM_FTPM_REQ_SIZE		0x408U
++#define QSEECOM_FTPM_RSP_SIZE		0x404U
++#define QSEECOM_FTPM_RSP_MAX_PAYLOAD	0x400U
++
++#define QSEECOM_FTPM_CTRL_SIZE		0x3000U
++#define QSEECOM_FTPM_CMD_OFF		0x30U
++#define QSEECOM_FTPM_RSP_OFF		0x1030U
++#define QSEECOM_FTPM_BUF_SIZE		0x1000U
++
++struct qseecom_ftpm_crb_ctrl {
++	__le32 req;
++	__le32 sts;
++	__le32 cancel;
++	__le32 start;
++	__le32 int_enable;
++	__le32 int_sts;
++	__le32 cmd_size;
++	__le32 cmd_pa_low;
++	__le32 cmd_pa_high;
++	__le32 rsp_size;
++	__le32 rsp_pa_low;
++	__le32 rsp_pa_high;
++} __packed;
++
++struct qseecom_ftpm {
++	struct device *dev;
++	struct tpm_chip *chip;
++	u32 app_id;
++
++	phys_addr_t ctrl_phys;
++	void *ctrl_va;
++	u64 bridge_handle;
++	bool bridge_created;
++
++	struct qcom_tzmem_pool *pool;
++	u8 *req;
++	u8 *rsp;
++};
++
++static int qseecom_ftpm_qsee_cmd(struct qseecom_ftpm *priv, u32 cmd,
++				 const void *payload, u32 payload_len)
++{
++	if (payload_len > QSEECOM_FTPM_REQ_SIZE - 8)
++		return -EINVAL;
++
++	memset(priv->req, 0, QSEECOM_FTPM_REQ_SIZE);
++	memset(priv->rsp, 0, QSEECOM_FTPM_RSP_SIZE);
++	put_unaligned_le32(cmd, priv->req);
++	put_unaligned_le32(payload_len, priv->req + 4);
++	if (payload && payload_len)
++		memcpy(priv->req + 8, payload, payload_len);
++	put_unaligned_le32(QSEECOM_FTPM_RSP_MAX_PAYLOAD, priv->rsp);
++
++	return qcom_scm_qseecom_app_send(priv->app_id,
++					 priv->req, QSEECOM_FTPM_REQ_SIZE,
++					 priv->rsp, QSEECOM_FTPM_RSP_SIZE);
++}
++
++static int qseecom_ftpm_bind_ctrl_area(struct qseecom_ftpm *priv)
++{
++	struct qseecom_ftpm_crb_ctrl *ca = priv->ctrl_va;
++	phys_addr_t cmd_pa = priv->ctrl_phys + QSEECOM_FTPM_CMD_OFF;
++	phys_addr_t rsp_pa = priv->ctrl_phys + QSEECOM_FTPM_RSP_OFF;
++	u64 pa64 = (u64)priv->ctrl_phys;
++	int ret;
++
++	memset(priv->ctrl_va, 0, QSEECOM_FTPM_CTRL_SIZE);
++	ca->cmd_size = cpu_to_le32(QSEECOM_FTPM_BUF_SIZE);
++	ca->cmd_pa_low = cpu_to_le32(lower_32_bits(cmd_pa));
++	ca->cmd_pa_high = cpu_to_le32(upper_32_bits(cmd_pa));
++	ca->rsp_size = cpu_to_le32(QSEECOM_FTPM_BUF_SIZE);
++	ca->rsp_pa_low = cpu_to_le32(lower_32_bits(rsp_pa));
++	ca->rsp_pa_high = cpu_to_le32(upper_32_bits(rsp_pa));
++	wmb();
++
++	ret = qseecom_ftpm_qsee_cmd(priv, QSEECOM_FTPM_CMD_SET_CTRL_AREA,
++				    &pa64, sizeof(pa64));
++	if (ret) {
++		dev_err(priv->dev, "SET_CTRL_AREA failed: %d\n", ret);
++		return ret;
++	}
++
++	ret = qseecom_ftpm_qsee_cmd(priv, QSEECOM_FTPM_CMD_POWER_ON, NULL, 0);
++	if (ret) {
++		dev_err(priv->dev, "POWER_ON failed: %d\n", ret);
++		qseecom_ftpm_qsee_cmd(priv, QSEECOM_FTPM_CMD_FLUSH_DISABLE,
++				      NULL, 0);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int qseecom_ftpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
++			     size_t cmd_len)
++{
++	struct qseecom_ftpm *priv = dev_get_drvdata(&chip->dev);
++	struct qseecom_ftpm_crb_ctrl *ca;
++	u8 *cmd_buf, *rsp_buf;
++	u32 sts, rsp_len;
++	int ret;
++
++	if (!priv || !priv->ctrl_va || !priv->req || !priv->rsp)
++		return -ENODEV;
++
++	if (cmd_len < TPM_HEADER_SIZE || cmd_len > QSEECOM_FTPM_BUF_SIZE)
++		return -EINVAL;
++
++	ca = priv->ctrl_va;
++	cmd_buf = (u8 *)priv->ctrl_va + QSEECOM_FTPM_CMD_OFF;
++	rsp_buf = (u8 *)priv->ctrl_va + QSEECOM_FTPM_RSP_OFF;
++
++	memcpy(cmd_buf, buf, cmd_len);
++	ca->sts = 0;
++	ca->start = cpu_to_le32(1);
++	wmb();
++
++	ret = qseecom_ftpm_qsee_cmd(priv, QSEECOM_FTPM_CMD_EXECUTE, NULL, 0);
++	if (ret) {
++		dev_err(&chip->dev, "QSEECOM EXECUTE failed: %d\n", ret);
++		return ret;
++	}
++
++	rmb();
++	sts = le32_to_cpu(ca->sts);
++	ca->sts = 0;
++	if (sts) {
++		dev_err(&chip->dev, "fTPM CRB error status: 0x%x\n", sts);
++		return -EIO;
++	}
++	if (le32_to_cpu(ca->start)) {
++		dev_err(&chip->dev, "fTPM did not consume CRB start bit\n");
++		return -EIO;
++	}
++
++	rsp_len = get_unaligned_be32(rsp_buf + 2);
++	if (rsp_len < TPM_HEADER_SIZE || rsp_len > QSEECOM_FTPM_BUF_SIZE) {
++		dev_err(&chip->dev, "invalid TPM response length: %u\n", rsp_len);
++		return -EIO;
++	}
++	if (rsp_len > bufsiz) {
++		dev_err(&chip->dev, "TPM response (%u) exceeds buffer (%zu)\n",
++			rsp_len, bufsiz);
++		return -E2BIG;
++	}
++
++	memcpy(buf, rsp_buf, rsp_len);
++	return rsp_len;
++}
++
++static const struct tpm_class_ops qseecom_ftpm_ops = {
++	.flags = TPM_OPS_AUTO_STARTUP,
++	.send = qseecom_ftpm_send,
++};
++
++static int qseecom_ftpm_get_ctrl_region(struct platform_device *pdev,
++					phys_addr_t *base, resource_size_t *size)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np;
++	struct reserved_mem *rmem;
++	struct resource *res;
++
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (np) {
++		rmem = of_reserved_mem_lookup(np);
++		of_node_put(np);
++		if (!rmem)
++			return -EINVAL;
++		*base = rmem->base;
++		*size = rmem->size;
++		return 0;
++	}
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
++	*base = res->start;
++	*size = resource_size(res);
++	return 0;
++}
++
++static void qseecom_ftpm_free_tzmem(void *data)
++{
++	qcom_tzmem_free(data);
++}
++
++static void qseecom_ftpm_teardown(struct qseecom_ftpm *priv)
++{
++	if (!priv->bridge_created)
++		return;
++
++	qseecom_ftpm_qsee_cmd(priv, QSEECOM_FTPM_CMD_FLUSH_DISABLE, NULL, 0);
++	qcom_tzmem_shm_bridge_delete(priv->bridge_handle);
++	priv->bridge_created = false;
++}
++
++static int qseecom_ftpm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct qcom_tzmem_pool_config pool_cfg = {
++		.initial_size = SZ_16K,
++		.policy = QCOM_TZMEM_POLICY_STATIC,
++	};
++	struct qseecom_ftpm *priv;
++	struct tpm_chip *chip;
++	resource_size_t ctrl_size;
++	int ret;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	priv->dev = dev;
++
++	ret = qseecom_ftpm_get_ctrl_region(pdev, &priv->ctrl_phys, &ctrl_size);
++	if (ret)
++		return ret;
++	if (ctrl_size < QSEECOM_FTPM_CTRL_SIZE)
++		return -EINVAL;
++
++	ret = qcom_scm_qseecom_app_get_id(QSEECOM_FTPM_APP_NAME, &priv->app_id);
++	if (ret) {
++		dev_dbg(dev, "QSEE app %s unavailable: %d\n",
++			QSEECOM_FTPM_APP_NAME, ret);
++		return ret == -ENOENT ? -ENODEV : ret;
++	}
++
++	priv->ctrl_va = devm_memremap(dev, priv->ctrl_phys,
++				      QSEECOM_FTPM_CTRL_SIZE, MEMREMAP_WC);
++	if (IS_ERR(priv->ctrl_va))
++		return PTR_ERR(priv->ctrl_va);
++
++	priv->pool = devm_qcom_tzmem_pool_new(dev, &pool_cfg);
++	if (IS_ERR(priv->pool))
++		return PTR_ERR(priv->pool);
++
++	priv->req = qcom_tzmem_alloc(priv->pool,
++				     ALIGN(QSEECOM_FTPM_REQ_SIZE, 64),
++				     GFP_KERNEL);
++	if (!priv->req)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, qseecom_ftpm_free_tzmem, priv->req);
++	if (ret)
++		return ret;
++
++	priv->rsp = qcom_tzmem_alloc(priv->pool,
++				     ALIGN(QSEECOM_FTPM_RSP_SIZE, 64),
++				     GFP_KERNEL);
++	if (!priv->rsp)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, qseecom_ftpm_free_tzmem, priv->rsp);
++	if (ret)
++		return ret;
++
++	ret = qcom_tzmem_shm_bridge_create(priv->ctrl_phys,
++					   QSEECOM_FTPM_CTRL_SIZE,
++					   &priv->bridge_handle);
++	if (ret) {
++		dev_err(dev, "failed to create SHM bridge for TPMControl %pa: %d\n",
++			&priv->ctrl_phys, ret);
++		return ret;
++	}
++	priv->bridge_created = true;
++
++	ret = qseecom_ftpm_bind_ctrl_area(priv);
++	if (ret) {
++		qcom_tzmem_shm_bridge_delete(priv->bridge_handle);
++		priv->bridge_created = false;
++		return ret;
++	}
++
++	/* tpmm_chip_alloc() sets dev_set_drvdata(dev, chip) for tpm_pm_*(). */
++	chip = tpmm_chip_alloc(dev, &qseecom_ftpm_ops);
++	if (IS_ERR(chip)) {
++		ret = PTR_ERR(chip);
++		qseecom_ftpm_teardown(priv);
++		return ret;
++	}
++
++	priv->chip = chip;
++	dev_set_drvdata(&chip->dev, priv);
++	chip->flags |= TPM_CHIP_FLAG_TPM2 | TPM_CHIP_FLAG_SYNC;
++
++	ret = tpm_chip_register(chip);
++	if (ret) {
++		dev_err(dev, "tpm_chip_register failed: %d\n", ret);
++		qseecom_ftpm_teardown(priv);
++		return ret;
++	}
++
++	dev_info(dev, "registered Qualcomm QSEECOM fTPM (app_id=%u, ctrl=%pa)\n",
++		 priv->app_id, &priv->ctrl_phys);
++	return 0;
++}
++
++static void qseecom_ftpm_remove(struct platform_device *pdev)
++{
++	struct tpm_chip *chip = platform_get_drvdata(pdev);
++	struct qseecom_ftpm *priv = dev_get_drvdata(&chip->dev);
++
++	tpm_chip_unregister(chip);
++	qseecom_ftpm_teardown(priv);
++}
++
++static void qseecom_ftpm_shutdown(struct platform_device *pdev)
++{
++	struct tpm_chip *chip = platform_get_drvdata(pdev);
++	struct qseecom_ftpm *priv = dev_get_drvdata(&chip->dev);
++
++	tpm_chip_unregister(chip);
++	qseecom_ftpm_teardown(priv);
++}
++
++static int qseecom_ftpm_suspend(struct device *dev)
++{
++	return tpm_pm_suspend(dev);
++}
++
++static int qseecom_ftpm_resume(struct device *dev)
++{
++	return tpm_pm_resume(dev);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qseecom_ftpm_pm_ops,
++				qseecom_ftpm_suspend,
++				qseecom_ftpm_resume);
++
++static const struct of_device_id qseecom_ftpm_of_match[] = {
++	{ .compatible = "qcom,qseecom-ftpm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qseecom_ftpm_of_match);
++
++static struct platform_driver qseecom_ftpm_driver = {
++	.probe = qseecom_ftpm_probe,
++	.remove = qseecom_ftpm_remove,
++	.shutdown = qseecom_ftpm_shutdown,
++	.driver = {
++		.name = "qcom-qseecom-ftpm",
++		.of_match_table = qseecom_ftpm_of_match,
++		.pm = pm_sleep_ptr(&qseecom_ftpm_pm_ops),
++	},
++};
++
++module_platform_driver(qseecom_ftpm_driver);
++
++MODULE_DESCRIPTION("Qualcomm QSEECOM fTPM 2.0 driver");
++MODULE_LICENSE("GPL");

@@ -594,6 +594,14 @@ OUT="${1:?Usage: $0 <kernel-out-dir>}"
 ./scripts/config --file "$OUT/.config" --enable QCOM_QSEECOM --enable GAOKUN3_FPCMD --enable GPIO_CDEV \
     --enable IKCONFIG
 
+# TEE subsystem (QCOMTEE SMCInvoke + legacy QSEECOM TEE frontend) and Qualcomm QSEECOM fTPM 2.0:
+# QCOMTEE selects QCOM_TZMEM_MODE_SHMBRIDGE, which is also required by TCG_QCOM_QSEECOM_FTPM to
+# map the firmware TPMControl CRB region (0x80890000) into TrustZone. Android loads no modules, so
+# every driver in the TEE/TPM stack must be built in (=y).
+./scripts/config --file "$OUT/.config" \
+    --enable TEE --enable QCOMTEE --enable TEE_QSEECOM \
+    --enable TCG_TPM --enable TCG_QCOM_QSEECOM_FTPM --enable HW_RANDOM_TPM
+
 # Gamepads and HID peripherals: aligned with GKI (android17-6.18 gki_defconfig). AOSP
 # android-base.config requires HID_PLAYSTATION, HID_SONY, and JOYSTICK_XPAD; built-in keylayouts
 # (Vendor_054c_*.kl, Vendor_045e_*.kl, etc.) expect events from these drivers. Under hid-generic,
@@ -756,6 +764,7 @@ DEBUG_INFO_BTF USERFAULTFD
 ARMV8_DEPRECATED SWP_EMULATION CP15_BARRIER_EMULATION SETEND_EMULATION
 TOUCHSCREEN_HIMAX_HX83121A_SPI TOUCHSCREEN_HIMAX_HX83121A_PEN TYPEC_MUX_GPIO_SBU USB_ANDROID_USB_STATE
 QCOM_QSEECOM GAOKUN3_FPCMD GPIO_CDEV IKCONFIG
+TEE QCOMTEE QCOM_TZMEM_MODE_SHMBRIDGE TEE_QSEECOM TCG_TPM TCG_QCOM_QSEECOM_FTPM HW_RANDOM_TPM
 LEDS_CLASS_MULTICOLOR INPUT_JOYSTICK JOYSTICK_XPAD JOYSTICK_XPAD_FF JOYSTICK_XPAD_LEDS
 HID_PLAYSTATION PLAYSTATION_FF HID_SONY SONY_FF HID_NINTENDO NINTENDO_FF HID_STEAM HID_MICROSOFT
 HID_LOGITECH HID_LOGITECH_DJ HID_APPLE HID_MAGICMOUSE HID_WACOM HID_UCLOGIC HID_BATTERY_STRENGTH
